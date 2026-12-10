@@ -231,8 +231,99 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
-/// 返回位图个数、并集基数、交集基数、各图基数之和、各图基数的最大值、跳过字节数与加权合计；
-/// 错误码见 Code。位图个数为 0 时并集与交集基数均为 0。
+/// 从 `body` 的字节偏移 `off` 处非对齐读取一个小端 u64。
+///
+/// 安全性：调用方（[`scan`]）已通过 [`header`] 的载荷长度校验，
+/// 且所有 `off + 8` 都不超过 `body.len()`（恰为 `k * words * 8`）。
+#[inline(always)]
+fn load_le_u64(body: &[u8], off: usize) -> u64 {
+    let p = body.as_ptr();
+    // x86_64 为小端，`from_le` 是恒等转换；非对齐读避免逐字节边界检查。
+    unsafe { u64::from_le(p.add(off).cast::<u64>().read_unaligned()) }
+}
+
+/// 位图去重合并的高频入口。
+///
+/// 布局：`k` 个位图首尾相接，每个位图占 `words` 个 u64 字，
+/// 位图 `i` 的第 `j` 个字位于字节偏移 `(i * words + j) * 8`（位图主序）。
+///
+/// 算法按位图外层、字位置内层做**单遍顺序扫描**：载荷在内存中只有一条
+/// 顺序读流，硬件预取与 TLB 行为不随位图个数或规模放大而退化，因此
+/// 规模放大 10 倍后每字耗时保持平稳。并集/交集需要按字位置跨图归约，
+/// 故在栈上放置两张长度至多 `MAX_WORDS` 的累加器（各 512 KiB，合计 1 MiB）：
+/// 第 0 张图直接播种，其余图顺序做 OR / AND；每张图的基数在同一遍扫描中
+/// 用 `count_ones` 累计并更新最大值；最后对两张累加器逐字求位计数得到
+/// 并集/交集基数。全程只使用栈，不发生任何堆分配，且无共享可变状态，
+/// 可被多线程并发调用，同一输入的输出逐位确定。
+///
+/// 错误分类与编号完全沿用 [`header`] / [`Code`]：
+/// 40001 个数超限、40002 头不足、40003 字数越界、40004 标志非零、
+/// 40005 保留非零、40006 载荷不足；尾部多余字节为跳过型，计入 `skipped`。
 pub fn scan(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (k, words, scale, need) = header(data)?;
+    let skipped = (data.len() - 24 - need) as u64;
+
+    let mut card_sum = 0u64;
+    let mut max_card = 0u64;
+    let mut union = 0u64;
+    let mut inter = 0u64;
+
+    if k != 0 {
+        let body = &data[24..24 + need];
+
+        // 按字位置的跨图归约累加器，全部驻留栈（最坏 2 * 65536 * 8 = 1 MiB），
+        // 不经过全局分配器，因此堆分配次数与新增峰值均为 0。
+        let mut acc_union = [0u64; MAX_WORDS];
+        let mut acc_inter = [0u64; MAX_WORDS];
+
+        // 第 0 张位图：顺序读取并播种两张累加器，同时得到该图基数。
+        let mut card0 = 0u64;
+        let mut off = 0usize; // 位图 0 紧接头后，段起点即 body 起点
+        for j in 0..words {
+            let w = load_le_u64(body, off);
+            acc_union[j] = w;
+            acc_inter[j] = w;
+            card0 += w.count_ones() as u64;
+            off += 8;
+        }
+        card_sum = card0;
+        max_card = card0;
+
+        // 其余各图：同一条顺序流上做 OR / AND 归约，并逐图统计基数与最大值。
+        for i in 1..k {
+            let mut card_i = 0u64;
+            let mut off = i * words * 8;
+            for j in 0..words {
+                let w = load_le_u64(body, off);
+                acc_union[j] |= w;
+                acc_inter[j] &= w;
+                card_i += w.count_ones() as u64;
+                off += 8;
+            }
+            card_sum += card_i;
+            if card_i > max_card {
+                max_card = card_i;
+            }
+        }
+
+        // 每个字位置的归约结果中，置位位数即该字对并/交基数的贡献。
+        for j in 0..words {
+            union += acc_union[j].count_ones() as u64;
+            inter += acc_inter[j].count_ones() as u64;
+        }
+    }
+
+    // 与只读参照 baseline / 测试 expected 保持同一运算顺序：
+    // 先得到精确整数基数之和（u64 对本契约最大规模仍精确），再乘尺度。
+    let total = card_sum as f64 * scale;
+
+    Ok(Report {
+        bitmaps: k as u64,
+        union,
+        inter,
+        card_sum,
+        max_card,
+        skipped,
+        total,
+    })
 }
